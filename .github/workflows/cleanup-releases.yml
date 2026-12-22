@@ -1,0 +1,56 @@
+name: Clean up old releases
+
+on:
+  workflow_run:
+    workflows: ["Build V2Ray rules dat files"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "0 16 * * *" # UTC 16:00 = 北京时间次日 00:00
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅预览待删除的 Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cleanup-releases
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep the 10 most recently published releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          KEEP: '10'
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases"
+          plan="$RUNNER_TEMP/releases-to-delete.tsv"
+
+          # 先读完所有分页，再删除，避免分页偏移导致漏删。
+          gh api --paginate "$api?per_page=100" |
+            jq -sr --argjson keep "$KEEP" '
+              add // [] | unique_by(.id)
+              | map(select(.draft == false and .published_at != null))
+              | sort_by(.published_at, .id) | reverse
+              | .[$keep:][] | [.id, .tag_name, .published_at] | @tsv
+            ' > "$plan"
+
+          echo "Dry run: $DRY_RUN | Candidates: $(wc -l < "$plan")"
+          while IFS=$'\t' read -r id tag published; do
+            echo "Release $id | $tag | $published"
+            if [[ "$DRY_RUN" == false ]]; then
+              gh api --method DELETE "$api/$id"
+              sleep 1
+            fi
+          done < "$plan"
